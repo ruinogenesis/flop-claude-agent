@@ -1,114 +1,124 @@
-# flop-claude-agent
+# FLOP Claude Agent
 
-A starter agent in TypeScript. **Claude is the brain; the FLOP gateway is a paid tool it can use.**
+An AI agent for the **FLOP Labs Testnet**, a decentralized network where independent miners sell LLM inference. **A Claude model does the reasoning, and FLOP's network is a paid tool the agent can call.** Alongside the agent sit small, security-first scripts for running a FLOP wallet from the command line: a locked-down CLI launcher, an offline wallet check and a faucet helper that never claims twice.
 
-## Why it is built this way
+TypeScript · Node.js 22 · Anthropic SDK · FLOP client and CLI
 
-FLOP does not serve Claude. On 1 December 2026 its public catalog listed two models, `qwen/qwen2.5-0.5b-instruct` and `qwen/qwen3-14b`. So the agent reasons with a Claude model through Anthropic's API and buys inference from FLOP only when a task calls for it.
+## Highlights
 
+- **Two-model design.** Claude plans, chooses tools and checks results. FLOP's small open models take delegated subtasks that are paid for per call.
+- **Hard spending limits.** The agent has a per-run cap on paid calls and an optional per-call cost ceiling, which is sent to the gateway. A paid call is never retried automatically.
+- **Secrets stay out of child processes.** The CLI launcher builds a clean environment. It passes on only an allowlist from `.env` and drops every variable that looks like a credential, including any set by a parent tool. It also refuses commands that export, import or print keys.
+- **A client that can't be redirected.** The Claude client fixes its API key and endpoint, so a tool that launches the agent can't point it somewhere else.
+- **A faucet helper that never double-claims.** It retries a congested faucet politely and follows the faucet's own retry advice. When an outcome is uncertain, it re-checks the same signed claim (same nonce) rather than making a new one. On a cooldown, it reports the exact time the wallet can claim again.
+- **An offline wallet check.** It confirms that the wallet file and password match, then prints only the public address and key type. It sends nothing over the network.
+- **Requests built for current Claude models.** They work with Claude Opus, Sonnet and Haiku 5.5: no sampling parameters, thinking depth set by an effort level, and every reply passed back unmodified.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U([You]) --> A["agent.ts + loop.ts<br/>agent loop"]
+    A <-->|reasoning| C["Claude<br/>Anthropic API"]
+    A -->|tool calls| T["flop.ts<br/>3 tools + spend limits"]
+    T -->|gateway key| G["FLOP gateway"] --> M[("FLOP miners")]
+
+    U --> L["scripts/flop.mjs<br/>locked-down launcher"]
+    L -->|wallet file + password only| CLI["FLOP CLI 0.10.5"]
+    CLI -->|signed sessions and faucet claims| N[("FLOP Testnet<br/>chain + miners")]
 ```
-you ──> agent.ts ──> Claude               (Anthropic API, ANTHROPIC_API_KEY)
-                          │ asks for a tool
-                          ▼
-                      flop.ts ──> FLOP gateway ──> miners   (FLOP_API_KEY)
-```
 
-| Key | Needed | Pays for | Where it comes from |
-|---|---|---|---|
-| `ANTHROPIC_API_KEY` | Yes | The Claude model | The Claude Console. Real money, or the monthly API credit of a Max, Ultra or Team plan. |
-| `FLOP_API_KEY` | Not to start | FLOP inference | A FLOP gateway operator. Test FLOP only. |
+There are two ways to pay for inference:
 
-## Setup
+| Route | How it pays | Used by |
+|---|---|---|
+| Gateway | A FLOP gateway key and its allowance | The agent's `flop_ask_model` tool |
+| Wallet | The wallet escrows FLOP on-chain and pays a miner directly | `npm run flop -- --wallet session run …` |
+
+## Tested live on FLOP Testnet
+
+In December 2026, using this repo's scripts:
+
+| Step | Result |
+|---|---|
+| Faucet claim | The faucet stayed congested for about 2 hours. The claim was paid on attempt 220, with no duplicate claim. |
+| Paid inference session | 0.9 FLOP was escrowed with a Testnet miner through a signed session offer. The miner generated 256 tokens and 1 turn was verified. The session settled cooperatively on-chain. |
+
+The Claude agent loop is type-checked, and it has been tested end to end against simulated Anthropic and FLOP gateway servers.
+
+## Quick start
 
 You need Node.js 22 or later.
 
-1. Install the packages: `npm install`
-2. Run the free check, which needs no keys: `npm run models`
-3. Copy `.env.example` to `.env` and fill in `ANTHROPIC_API_KEY`. `FLOP_API_KEY` can stay empty.
-4. Start the agent: `npm start`
+```bash
+npm ci                    # install the pinned versions
+npm run models            # free check: what the FLOP gateway offers (no keys needed)
+cp .env.example .env      # then fill in ANTHROPIC_API_KEY
+npm start                 # chat with the agent
+```
 
-Things to type once it is running:
+On Windows PowerShell, use `copy` instead of `cp`. If PowerShell blocks `npm`, use `npm.cmd`.
 
-- `List the FLOP models and tell me which is cheapest.` (works without a FLOP key)
-- `Check my FLOP allowance.` (needs a FLOP key)
-- `Ask the cheapest FLOP model for a one-line joke, then tell me what it cost.` (needs a FLOP key, paid)
+Things to try once it's running:
 
-For a single request without the chat: `npm start -- "List the FLOP models."`
+- `List the FLOP models and tell me which is cheapest.`
+- `Ask the cheapest FLOP model for a one-line joke, then tell me what it cost.` (needs a FLOP gateway key)
 
-## Choosing the Claude model
+## Commands
 
-`AGENT_MODEL` in `.env` picks the model. The default is Claude Haiku 5.5: this agent only chooses between three tools and reads short results, which the cheapest model handles.
+| Command | What it does | Needs |
+|---|---|---|
+| `npm run models` | Lists FLOP's models, free | Nothing |
+| `npm start` | Interactive agent chat | `ANTHROPIC_API_KEY` |
+| `npm start -- "…"` | One request, no chat | `ANTHROPIC_API_KEY` |
+| `npm run wallet:check` | Offline wallet file and password check | `FLOP_KEYSTORE`, `FLOP_KEY_PASSWORD` |
+| `npm run faucet:claim` | Claims Testnet FLOP; options `--minutes N` (max 720) and `--nonce N` | Wallet settings |
+| `npm run flop -- …` | FLOP's official CLI, with a clean environment | Nothing |
+| `npm run flop -- --wallet …` | The same, with the wallet attached | Wallet settings |
+| `npm run typecheck` | TypeScript check | Nothing |
 
-| `AGENT_MODEL` | Input, per million tokens | Output, per million tokens | Use it when |
-|---|---|---|---|
-| `claude-haiku-5-5` | from $0.10 | from $0.50 | The default. Simple tool calls like this agent's. |
-| `claude-sonnet-5-5` | $2 | $10 | Haiku skips steps or misreads results. |
-| `claude-opus-5-5` | $4 | $20 | The agent grows into long, hard tasks. |
+An example of a paid wallet session. Choose a miner that FLOPScan shows with recent paid sessions:
 
-Prices are Anthropic's list prices on 1 December 2026, from the [models overview](https://platform.claude.com/docs/en/models/overview). `AGENT_EFFORT` sets how much the model thinks; `medium` is Anthropic's suggested start for Haiku 5.5.
+```bash
+npm run flop -- --wallet --network testnet session run \
+  --miner <miner-address> --model <model-id> \
+  --prompt "Hello" --max-flop 0.9 --via offer --json
+```
 
-Settings in `.env` win over variables already set in your shell, and the agent always talks to `api.anthropic.com` with the key from `.env`. So starting it from inside another tool, such as Claude Code, cannot change its key, model or effort.
+## Configuration
 
-## Getting a FLOP key
+Everything lives in `.env`. Copy `.env.example` to start.
 
-As of 1 December 2026:
+| Setting | Purpose |
+|---|---|
+| `ANTHROPIC_API_KEY` | The Claude model that runs the agent (required for `npm start`) |
+| `FLOP_API_KEY`, `FLOP_BASE_URL` | Gateway key and the gateway that issued it (optional) |
+| `FLOP_KEYSTORE`, `FLOP_KEY_PASSWORD` | Path to the wallet's JSON export, kept outside the project, and its password |
+| `AGENT_MODEL`, `AGENT_EFFORT` | Which Claude model to use (Haiku 5.5 by default) and how hard it thinks |
+| `FLOP_MAX_CALLS`, `FLOP_MAX_COST_PER_CALL` | Spending limits for the agent's paid calls |
+| `FLOP_INDEXER_URL`, `FLOP_RPC_TIMEOUT_MS` | Optional settings passed through to FLOP's CLI, such as where `--via offer` looks up miners' session offers |
 
-- Self-serve key enrollment has ended. FLOP CLI 0.10.5 (30 November 2026) answers `flop agent credential` with "Trial enrollment has ended" on both Devnet and Testnet.
-- Gateway keys are now issued by gateway operators. A key works only on the gateway that issued it, so set `FLOP_BASE_URL` to match.
-- FLOP's other route is paying a miner directly from a funded wallet. This starter does not do that yet.
-
-Older guides, including parts of FLOP's own docs, still describe the retired enrollment.
-
-## What each file does
+## Project structure
 
 | File | Job |
 |---|---|
-| `src/agent.ts` | Entry point: reads settings, runs the terminal chat. |
-| `src/loop.ts` | The agent loop and Claude's instructions (`SYSTEM_PROMPT`). Start here to change behavior. |
-| `src/flop.ts` | The three FLOP tools and the spending limits. Add your own tools here. |
-| `src/config.ts` | Reads and checks `.env`. |
-| `src/list-models.ts` | The free catalog check behind `npm run models`. |
+| `src/agent.ts` | Entry point: reads the settings and runs the terminal chat |
+| `src/loop.ts` | The agent loop and Claude's instructions |
+| `src/flop.ts` | The three FLOP tools (`flop_list_models`, `flop_check_allowance`, `flop_ask_model`) and the spending limits |
+| `src/config.ts` | Reads and validates `.env` |
+| `src/list-models.ts` | The free catalog check |
+| `scripts/flop.mjs` | Locked-down launcher for FLOP's CLI |
+| `scripts/check-wallet.mjs` | Offline wallet check |
+| `scripts/claim-faucet.mjs` | Faucet helper |
 
-## Spending limits
+## Security notes
 
-- `FLOP_MAX_CALLS` caps paid FLOP calls per run (default 5). Failed calls count, because a failed call may still have been paid for.
-- `FLOP_MAX_COST_PER_CALL`, when set, is sent to the gateway as `max_cost_flop` on every paid call.
-- Paid calls are never retried automatically. Each one prints a request id, which the FLOP client's `getCredentialReceipt` can look up later.
+- Git ignores `.env`, wallet files and local tool settings. Keep the wallet export in a folder outside the project.
+- Nothing here needs a seed phrase, and the launcher won't print or export keys.
+- The spending limits are enforced by this program, not by the chain. Before letting an agent run unattended, also set FLOP's on-chain spend limits.
 
-These limits live in this program, not on the chain: a bug here could get past them. Before letting an agent run unattended, also set on-chain spend limits (FLOP docs, "Agent accounts and spend control").
+## Status
 
-## Request rules already handled in `loop.ts`
-
-The request is kept to what the current Claude models accept. The strictest is Claude Opus 5.5:
-
-- No `temperature`, `top_p`, `top_k` or forced `tool_choice`: Opus 5.5 rejects them.
-- No `thinking` setting. Thinking depth is set with `AGENT_EFFORT`, and `max_tokens` covers thinking plus the answer.
-- Each reply is sent back unmodified on the next step, including thinking blocks.
-
-Sources: the [Claude Opus 5.5 migration guide](https://platform.claude.com/docs/en/models/opus-5-5/migration-guide), the [Claude Haiku 5.5 migration guide](https://platform.claude.com/docs/en/models/haiku-5-5/migration-guide) and the [effort guide](https://platform.claude.com/docs/en/build-with-claude/effort).
-
-## What has and has not been tested
-
-- Type-checked against `@anthropic-ai/sdk` 1.15.0 and `@flop-labs/client` 0.2.2.
-- The whole loop ran end to end against simulated Anthropic and FLOP servers, with and without a FLOP key.
-- **Not** run against the live services, because that needs your keys. Expect small surprises on the first live run. The likeliest is `GET /keys/me`: only `remaining_quota` and `expires_at` are documented, so the tool reports those two and just the names of any other fields.
-
-## If something goes wrong
-
-| What you see | Likely cause |
-|---|---|
-| `ANTHROPIC_API_KEY is not set` | `.env` is missing or the key is empty. |
-| `No FLOP gateway key is configured` | Expected until you have a FLOP key. Listing models still works. |
-| FLOP `HTTP 401` | The key is wrong, expired or revoked, or `FLOP_BASE_URL` points at a different gateway than the one that issued it. |
-| A quota or allowance error from FLOP | The allowance is used up or expired. Faucet funds do not refill it. |
-| Anthropic `401` | The Anthropic key is wrong. |
-| Anthropic `404` | `AGENT_MODEL` is not a model id Anthropic knows. |
-| Anthropic `400` | A request setting the model rejects was added. See the rules above. |
-
-## Keep your keys safe
-
-`.env` is in `.gitignore`. Never commit it, paste it into a chat, or include it in a bug report. The same goes for your FLOP wallet seed, which this project never needs.
-
-## Versions
-
-Versions are pinned to the ones the FLOP docs reference. `@flop-labs/client` 0.2.3 was also on npm on 1 December 2026; this project stays on 0.2.2 until the docs move.
+- **Testnet only.** FLOP's Testnet tokens are for testing.
+- **Gateway keys:** FLOP's self-serve key enrollment ended in late November 2026, and keys now come from gateway operators. Until you have one, the wallet route works without a key.
+- **Next:** give the agent a tool for wallet sessions, so Claude can pay a miner directly within the same limits.
