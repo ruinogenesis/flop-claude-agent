@@ -1,28 +1,22 @@
 {
-  "name": "flop-claude-agent",
-  "version": "0.1.0",
+  "name": "flop-testnet-toolkit",
+  "version": "0.2.0",
   "private": true,
-  "description": "Starter agent: a Claude model as the brain, the FLOP gateway as a paid inference tool",
+  "description": "Security-first scripts for running a FLOP Testnet wallet with FLOP's official CLI: faucet claims, live miner checks and paid inference sessions",
   "type": "module",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "start": "tsx src/agent.ts",
-    "models": "tsx src/list-models.ts",
-    "typecheck": "tsc --noEmit",
     "flop": "node scripts/flop.mjs",
     "wallet:check": "node scripts/check-wallet.mjs",
-    "faucet:claim": "node scripts/claim-faucet.mjs"
+    "balance": "node scripts/balance.mjs",
+    "faucet:claim": "node scripts/claim-faucet.mjs",
+    "scout": "node scripts/scout.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.15.0",
     "@flop-labs/cli": "0.10.5",
-    "@flop-labs/client": "0.2.2"
-  },
-  "devDependencies": {
-    "@types/node": "^22.20.7",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "@polkadot/keyring": "^14.0.3",
+    "@polkadot/util-crypto": "^14.0.3"
   }
 }
