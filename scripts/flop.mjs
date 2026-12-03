@@ -5,8 +5,8 @@
 //   npm run flop -- --wallet <arguments>   adds your wallet file and password
 //
 // With --wallet, the CLI gets --keystore <FLOP_KEYSTORE> and
-// --password-env FLOP_KEY_PASSWORD. It never receives ANTHROPIC_API_KEY or
-// any other secret from .env, and the password is never printed.
+// --password-env FLOP_KEY_PASSWORD. It never receives any other secret from
+// .env, and the password is never printed.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -24,7 +24,7 @@ function stop(message) {
   process.exit(1);
 }
 
-if (!existsSync(cli)) stop("FLOP's CLI is not installed in this project. Run: npm ci --ignore-scripts");
+if (!existsSync(cli)) stop("FLOP's CLI is not installed in this project. Run: npm install --ignore-scripts");
 
 let settings = {};
 try {

@@ -1,89 +1,87 @@
-# FLOP Claude Agent
+# FLOP Testnet Toolkit
 
-An AI agent for the **FLOP Labs Testnet**, a decentralized network where independent miners sell LLM inference. **A Claude model does the reasoning, and FLOP's network is a paid tool the agent can call.** Alongside the agent sit small, security-first scripts for running a FLOP wallet from the command line: a locked-down CLI launcher, an offline wallet check and a faucet helper that never claims twice.
+Security-first command-line scripts for using a wallet on the **FLOP Labs Testnet**, a decentralized network where independent miners sell verified LLM inference. They claim Testnet FLOP from the faucet, find a miner that is serving right now, and run a paid inference session that settles on-chain. Everything goes through FLOP's official CLI and your own wallet file: no AI agent, no API keys, no other services.
 
-TypeScript · Node.js 22 · Anthropic SDK · FLOP client and CLI
+Node.js 22 · FLOP CLI 0.10.5 · no other accounts needed
 
 ## Highlights
 
-- **Two-model design.** Claude plans, chooses tools and checks results. FLOP's small open models take delegated subtasks that are paid for per call.
-- **Hard spending limits.** The agent has a per-run cap on paid calls and an optional per-call cost ceiling, which is sent to the gateway. A paid call is never retried automatically.
 - **Secrets stay out of child processes.** The CLI launcher builds a clean environment. It passes on only an allowlist from `.env` and drops every variable that looks like a credential, including any set by a parent tool. It also refuses commands that export, import or print keys.
-- **A client that can't be redirected.** The Claude client fixes its API key and endpoint, so a tool that launches the agent can't point it somewhere else.
-- **A faucet helper that never double-claims.** It retries a congested faucet politely and follows the faucet's own retry advice. When an outcome is uncertain, it re-checks the same signed claim (same nonce) rather than making a new one. On a cooldown, it reports the exact time the wallet can claim again.
 - **An offline wallet check.** It confirms that the wallet file and password match, then prints only the public address and key type. It sends nothing over the network.
-- **Requests built for current Claude models.** They work with Claude Opus, Sonnet and Haiku 5.5: no sampling parameters, thinking depth set by an effort level, and every reply passed back unmodified.
+- **A balance check without the password.** It reads only the public address from the wallet file.
+- **A faucet helper that never double-claims.** It retries a congested faucet politely and follows the faucet's own retry advice. When an outcome is uncertain, it re-checks the same signed claim (same nonce) rather than making a new one. On a cooldown, it reports the exact time the wallet can claim again.
+- **A live miner scout.** It reads the last 30 minutes of channel activity on FLOPScan and derives each channel's ID (BLAKE2b-256) to match opens with settlements and refunds. It ranks miners by how many recent sessions they actually settled, proves the best endpoints live, then prints a ready command. It is read-only, needs no packages, and never touches the wallet.
 
-## Architecture
+## How a paid session works
 
 ```mermaid
 flowchart LR
-    U([You]) --> A["agent.ts + loop.ts<br/>agent loop"]
-    A <-->|reasoning| C["Claude<br/>Anthropic API"]
-    A -->|tool calls| T["flop.ts<br/>3 tools + spend limits"]
-    T -->|gateway key| G["FLOP gateway"] --> M[("FLOP miners")]
-
+    U([You]) --> S["scripts/scout.mjs<br/>read-only miner check"]
+    S -->|public data| P[("FLOPScan, offer feed,<br/>miner directory, miner endpoints")]
+    S -->|ready command| U
     U --> L["scripts/flop.mjs<br/>locked-down launcher"]
     L -->|wallet file + password only| CLI["FLOP CLI 0.10.5"]
-    CLI -->|signed sessions and faucet claims| N[("FLOP Testnet<br/>chain + miners")]
+    CLI -->|escrow, settle, faucet claim| N[("FLOP Testnet chain")]
+    CLI -->|prompt, verified reply| M[("Miner endpoint")]
 ```
 
-There are two ways to pay for inference:
+The CLI locks the escrow in an on-chain channel with one miner, sends one prompt, verifies the proof that comes back with the reply, and the miner settles the channel. There are two ways to open the channel:
 
-| Route | How it pays | Used by |
+| Path | How it opens | Use it for |
 |---|---|---|
-| Gateway | A FLOP gateway key and its allowance | The agent's `flop_ask_model` tool |
-| Wallet | The wallet escrows FLOP on-chain and pays a miner directly | `npm run flop -- --wallet session run …` |
+| `--via force` | The miner has to accept first. If it doesn't, the CLI reclaims the escrow after about 11 minutes | Larger sessions, and busy periods |
+| `--via offer` | Uses a miner's signed offer and opens straight away | Small sessions, which most miners won't accept as a force-open |
+
+If anything fails after the channel opens, the CLI reclaims the escrow itself once the channel's lifetime (`--max-duration`, 1,200 seconds by default) has passed, as long as it keeps running.
 
 ## Tested live on FLOP Testnet
 
-In December 2026, using this repo's scripts:
+In December 2026:
 
 | Step | Result |
 |---|---|
 | Faucet claim | The faucet stayed congested for about 2 hours. The claim was paid on attempt 220, with no duplicate claim. |
-| Paid inference session | 0.9 FLOP was escrowed with a Testnet miner through a signed session offer. The miner generated 256 tokens and 1 turn was verified. The session settled cooperatively on-chain. |
+| Paid session, signed offer | 0.9 FLOP was escrowed with a Testnet miner. One turn of 256 tokens was verified and the channel settled cooperatively on-chain. |
+| Paid session, force-open | 9.6 FLOP was escrowed with a miner checked live minutes earlier. It settled cooperatively about 2 minutes after opening, at a time when roughly two in three large channels across the network were not settling. |
 
-The Claude agent loop is type-checked, and it has been tested end to end against simulated Anthropic and FLOP gateway servers.
+The scout was tested end to end against mocked copies of the public APIs, and its channel-ID derivation matches real settled channels on-chain.
 
 ## Quick start
 
 You need Node.js 22 or later.
 
 ```bash
-npm ci                    # install the pinned versions
-npm run models            # free check: what the FLOP gateway offers (no keys needed)
-cp .env.example .env      # then fill in ANTHROPIC_API_KEY
-npm start                 # chat with the agent
+npm install --ignore-scripts   # FLOP's CLI, pinned, plus two wallet libraries
+cp .env.example .env           # then set your wallet file path and password
+npm run wallet:check           # offline: do the file and password match?
+npm run balance                # your balance and FLOPScan link
+npm run faucet:claim           # once every 24 hours
+npm run scout -- --amount 9.6  # find a miner settling right now
 ```
 
-On Windows PowerShell, use `copy` instead of `cp`. If PowerShell blocks `npm`, use `npm.cmd`.
-
-Things to try once it's running:
-
-- `List the FLOP models and tell me which is cheapest.`
-- `Ask the cheapest FLOP model for a one-line joke, then tell me what it cost.` (needs a FLOP gateway key)
+Then run the command the scout prints. On Windows PowerShell, use `copy` instead of `cp`, and `npm.cmd` instead of `npm`.
 
 ## Commands
 
 | Command | What it does | Needs |
 |---|---|---|
-| `npm run models` | Lists FLOP's models, free | Nothing |
-| `npm start` | Interactive agent chat | `ANTHROPIC_API_KEY` |
-| `npm start -- "…"` | One request, no chat | `ANTHROPIC_API_KEY` |
-| `npm run wallet:check` | Offline wallet file and password check | `FLOP_KEYSTORE`, `FLOP_KEY_PASSWORD` |
+| `npm run wallet:check` | Offline wallet file and password check | Wallet settings |
+| `npm run balance` | Balance and FLOPScan link, without the password | `FLOP_KEYSTORE` |
 | `npm run faucet:claim` | Claims Testnet FLOP; options `--minutes N` (max 720) and `--nonce N` | Wallet settings |
+| `npm run scout` | Ranks miners by recent settled sessions and checks the best live; options `--amount`, `--minutes`, `--model`, `--top` | Nothing |
 | `npm run flop -- …` | FLOP's official CLI, with a clean environment | Nothing |
 | `npm run flop -- --wallet …` | The same, with the wallet attached | Wallet settings |
-| `npm run typecheck` | TypeScript check | Nothing |
 
-An example of a paid wallet session. Choose a miner that FLOPScan shows with recent paid sessions:
+A paid session, with the values the scout prints:
 
 ```bash
-npm run flop -- --wallet --network testnet session run \
-  --miner <miner-address> --model <model-id> \
-  --prompt "Hello" --max-flop 0.9 --via offer --json
+npm run flop -- --wallet --network testnet session run --via force \
+  --miner <miner-address> --endpoint <miner-endpoint> --model <exact-model-name> \
+  --max-flop 9.6 --max-tokens 256 --max-duration 1200 \
+  --prompt "Say hello in one short sentence." --json
 ```
+
+Success prints `"cooperative": true` and `"verified_turns": 1`.
 
 ## Configuration
 
@@ -91,34 +89,37 @@ Everything lives in `.env`. Copy `.env.example` to start.
 
 | Setting | Purpose |
 |---|---|
-| `ANTHROPIC_API_KEY` | The Claude model that runs the agent (required for `npm start`) |
-| `FLOP_API_KEY`, `FLOP_BASE_URL` | Gateway key and the gateway that issued it (optional) |
-| `FLOP_KEYSTORE`, `FLOP_KEY_PASSWORD` | Path to the wallet's JSON export, kept outside the project, and its password |
-| `AGENT_MODEL`, `AGENT_EFFORT` | Which Claude model to use (Haiku 5.5 by default) and how hard it thinks |
-| `FLOP_MAX_CALLS`, `FLOP_MAX_COST_PER_CALL` | Spending limits for the agent's paid calls |
-| `FLOP_INDEXER_URL`, `FLOP_RPC_TIMEOUT_MS` | Optional settings passed through to FLOP's CLI, such as where `--via offer` looks up miners' session offers |
+| `FLOP_KEYSTORE` | Full path to the wallet's JSON export, kept outside the project |
+| `FLOP_KEY_PASSWORD` | Its password, in single quotes. Without them, everything after a `#` is dropped |
+| `FLOP_INDEXER_URL` | Where `--via offer` looks up miners' signed offers (FLOP's official feed by default) |
+| `FLOP_RPC_TIMEOUT_MS` | How long the CLI waits to connect to FLOP's node |
+
+## Session tips
+
+- **Check the miner within about 10 minutes of running.** Miners go from healthy to overloaded quickly, and a directory can show a miner as ready while it isn't serving.
+- **Copy the model name exactly** as the miner's endpoint reports it. The CLI compares it character for character, and only after the escrow is locked.
+- **Keep about 0.35 FLOP spare** for the opening fee and a possible refund transaction. Fees rise when the network is busy.
+- **Don't press Ctrl+C once a session starts.** The CLI reclaims a failed session's escrow itself, but only while it keeps running.
 
 ## Project structure
 
 | File | Job |
 |---|---|
-| `src/agent.ts` | Entry point: reads the settings and runs the terminal chat |
-| `src/loop.ts` | The agent loop and Claude's instructions |
-| `src/flop.ts` | The three FLOP tools (`flop_list_models`, `flop_check_allowance`, `flop_ask_model`) and the spending limits |
-| `src/config.ts` | Reads and validates `.env` |
-| `src/list-models.ts` | The free catalog check |
 | `scripts/flop.mjs` | Locked-down launcher for FLOP's CLI |
 | `scripts/check-wallet.mjs` | Offline wallet check |
+| `scripts/balance.mjs` | Balance check from the public address |
 | `scripts/claim-faucet.mjs` | Faucet helper |
+| `scripts/scout.mjs` | Read-only live miner scout |
 
 ## Security notes
 
 - Git ignores `.env`, wallet files and local tool settings. Keep the wallet export in a folder outside the project.
-- Nothing here needs a seed phrase, and the launcher won't print or export keys.
-- The spending limits are enforced by this program, not by the chain. Before letting an agent run unattended, also set FLOP's on-chain spend limits.
+- Nothing here needs a seed phrase or an API key, and the launcher won't print or export keys.
+- Installs use `--ignore-scripts`, so downloaded packages can't run setup code, and FLOP's CLI is pinned to a tested version.
+- The scout and the balance check never read the password. Everything they download is treated as data.
 
 ## Status
 
 - **Testnet only.** FLOP's Testnet tokens are for testing.
-- **Gateway keys:** FLOP's self-serve key enrollment ended in late November 2026, and keys now come from gateway operators. Until you have one, the wallet route works without a key.
-- **Next:** give the agent a tool for wallet sessions, so Claude can pay a miner directly within the same limits.
+- **Pinned to FLOP CLI 0.10.5**, the version these steps were tested with. Update it when FLOP announces a required change.
+- Earlier versions of this repo included a Claude-powered agent that paid through a FLOP gateway key. It was removed because the wallet route needs no API keys; it remains in the git history.
