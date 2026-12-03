@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (3 Dec 2026)
+
+**Changed**
+
+- The CLI launcher's credential filter now matches only generic secret names. It no longer names any vendor, and it also catches names containing `ACCESS_KEY` or `CREDENTIAL`, such as `AWS_ACCESS_KEY_ID` and `GOOGLE_APPLICATION_CREDENTIALS`.
+
 ## 0.2.0 (3 Dec 2026): wallet toolkit, agent removed
 
 The AI agent is gone. FLOP's wallet route through its official CLI needs no AI agent and no API keys, so the repo now holds only the wallet tools.

@@ -45,7 +45,7 @@ if (/\bkeys\s+(export|import)\b/.test(args.join(" ")) || args.includes("--print-
 
 // Start from the current environment, minus every name in .env and anything
 // that looks like a credential, including variables a launching tool set.
-const credential = /^(ANTHROPIC|CLAUDE)|TOKEN|SECRET|PASSWORD|PASSPHRASE|API_?KEY|PRIVATE|MNEMONIC|SEED/i;
+const credential = /TOKEN|SECRET|PASSWORD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE|CREDENTIAL|MNEMONIC|SEED/i;
 const env = {};
 for (const [name, value] of Object.entries(process.env)) {
   if (value === undefined || name in settings || credential.test(name)) continue;
