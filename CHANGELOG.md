@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.2 (4 Dec 2026)
+
+**Changed**
+
+- The scout tries signed offers first, for any amount. A miner qualifies when it settled signed offers of about your size and holds a live offer that accepts your amount and doesn't expire within about 2 minutes. The miner prices its own offer, so it can't turn the session down over the amount after the escrow is locked.
+- Force-open miners are judged on force-opens alone. A force-open counts against a miner when the miner never accepted it, or accepted it and then let it time out. Previously a miner that settled only signed offers could be recommended for a force-open it would never accept. Offer-only miners are no longer suggested for force-opens.
+- Miners are judged only on sessions between half and one and a half times your amount. Settling large escrows doesn't show that a miner will accept a smaller one.
+- The scout prints a backup command for a second miner, with a reminder to run it only if the first fails before a channel opens.
+- On Windows, the printed commands start with `npm.cmd`.
+
+**Added**
+
+- The scout reads the network's fee level from FLOP's public node. It warns when a force-open of your amount risks being refused after the miner accepts it, which happens when fees are high.
+
 ## 0.2.1 (3 Dec 2026)
 
 **Changed**

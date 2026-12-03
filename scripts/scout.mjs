@@ -1,6 +1,10 @@
 // Finds FLOP Testnet miners that are settling paid sessions right now,
 // checks the best ones live, and prints a command for you to run.
 //
+// It prefers miners' signed offers: the miner prices the offer itself, so it
+// can't turn the session down after your escrow is locked. Force-opens are the
+// fallback, and miners are judged on force-opens alone for that.
+//
 // Needs no packages. Reads only public pages and never touches a key, a
 // password or a wallet file. Everything it downloads is treated as data.
 //
@@ -166,12 +170,74 @@ export async function getJson(url, { tries = 12, init } = {}) {
   throw new Error(`${url} failed: ${last}`);
 }
 
+// ---------- the network's fee level ----------
+
+export const RPC = "wss://testnet.flop.network"; // FLOP's public node
+// Storage key of TransactionPayment.NextFeeMultiplier: twox128("TransactionPayment") + twox128("NextFeeMultiplier")
+const FEE_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc";
+// Some miners refuse a session after accepting the channel unless the escrow
+// covers their own fees: about 3.14 FLOP per turn times the fee level, in one
+// case seen in December 2026. Below this, force-opens are risky.
+const FEE_FLOP_PER_TURN = 3.2;
+
+// FixedU128: a little-endian u128 scaled by 10^18. 1.0 means normal fees.
+export function decodeFixedU128(text) {
+  if (!/^0x([0-9a-f]{2}){1,16}$/i.test(String(text))) throw new Error("not a FixedU128 value");
+  const bytes = unhex(text);
+  let value = 0n;
+  for (let i = bytes.length - 1; i >= 0; i -= 1) value = (value << 8n) | BigInt(bytes[i]);
+  return Number(value / 10n ** 12n) / 1e6;
+}
+
+// Reads the fee multiplier straight from the chain. Read-only, signs nothing.
+export function feeLevel({ url = RPC, timeoutMs = 15_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    if (typeof WebSocket !== "function") {
+      reject(new Error("this Node.js has no WebSocket"));
+      return;
+    }
+    let socket;
+    let done = false;
+    const finish = (error, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        socket?.close();
+      } catch {}
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => finish(new Error("no answer")), timeoutMs);
+    try {
+      socket = new WebSocket(url);
+    } catch (error) {
+      finish(error);
+      return;
+    }
+    socket.onerror = () => finish(new Error("could not connect"));
+    socket.onopen = () => socket.send(JSON.stringify({ id: 1, jsonrpc: "2.0", method: "state_getStorage", params: [FEE_KEY] }));
+    socket.onmessage = (event) => {
+      try {
+        const body = JSON.parse(String(event.data));
+        finish(null, decodeFixedU128(body.result));
+      } catch (error) {
+        finish(error);
+      }
+    };
+  });
+}
+
+// ---------- channel activity ----------
+
 // Pages FLOPScan's compute-channel transactions, newest first, back to `minutes` ago.
 export async function scanChannels(minutes, { log = () => {}, now = Date.now() } = {}) {
   const since = now - minutes * 60_000;
   const seen = new Set();
   const opens = [];
   const outcomes = new Map();
+  const accepted = new Set(); // force-opens the miner accepted (forceAck)
+  let head = 0;
   for (let page = 0; page < 600; page += 1) {
     const body = await getJson(`${FLOPSCAN}/api/transactions?limit=100&offset=${page * 100}&section=computeChannel`);
     const rows = body.data ?? [];
@@ -179,6 +245,7 @@ export async function scanChannels(minutes, { log = () => {}, now = Date.now() }
     for (const tx of rows) {
       if (seen.has(tx.hash)) continue; // new rows push old ones down, so pages overlap
       seen.add(tx.hash);
+      head = Math.max(head, Number(tx.blockNumber) || 0);
       if (tx.success === false) continue;
       const p = tx.params ?? [];
       if (tx.method === "openChannelWithProfiledOffer" || tx.method === "openChannelWithOffer") {
@@ -187,6 +254,8 @@ export async function scanChannels(minutes, { log = () => {}, now = Date.now() }
         opens.push({ via: "force", agent: tx.sender, miner: p[0], nonce: units(p[8]), escrow: units(p[7]), ts: tx.timestamp });
       } else if (tx.method === "openChannel") {
         opens.push({ via: "direct", agent: tx.sender, miner: p[0], nonce: units(p[9]), escrow: units(p[8]), ts: tx.timestamp });
+      } else if (tx.method === "forceAck") {
+        accepted.add(String(p[0]).toLowerCase());
       } else if (["settle", "finalize", "timeout", "expireForceOpen"].includes(tx.method)) {
         const id = String(p[0]).toLowerCase();
         if (!outcomes.has(id)) outcomes.set(id, { kind: tx.method, ts: tx.timestamp });
@@ -195,58 +264,62 @@ export async function scanChannels(minutes, { log = () => {}, now = Date.now() }
     if ((page + 1) % 25 === 0) log(`  read ${page + 1} pages, back to ${new Date(rows.at(-1).timestamp).toLocaleTimeString()}`);
     if (rows.at(-1).timestamp < since) break;
   }
-  return { opens: opens.filter((o) => o.ts >= since), outcomes, since };
+  return { opens: opens.filter((o) => o.ts >= since), outcomes, accepted, head, since };
 }
 
-// Per miner: of the channels opened 4-20 minutes ago, how many have settled?
-// A healthy miner settles in 1-4 minutes, so one still open after 4 minutes
-// is probably failing. Older channels show timeouts and stuck ones.
+const blankPath = () => ({ judged: 0, settled: 0, refused: 0, notAccepted: 0, accepted: 0, seconds: [], lastSettle: 0 });
+
+// Per miner and per path (offer, force, direct): of the channels of about
+// `amount` (half to one and a half times it) opened at least 4 minutes ago,
+// how many settled? A healthy miner settles in 1-4 minutes. A force-open
+// that was accepted and then timed out means the miner refused the session
+// after the escrow was locked.
 export function minerStats(scan, amount, now = Date.now()) {
   const low = amount / 2n;
   const high = (amount * 3n) / 2n;
   const byMiner = new Map();
   for (const o of scan.opens) {
-    if (!o.miner) continue;
-    let s = byMiner.get(o.miner);
-    if (!s) {
-      s = { miner: o.miner, opens: 0, recentSettled: 0, recentOpen: 0, similarSettled: 0, similarTotal: 0, older: { settled: 0, timeout: 0, expired: 0, stuck: 0 }, settleSeconds: [], lastSettle: 0 };
-      byMiner.set(o.miner, s);
-    }
-    s.opens += 1;
+    if (!o.miner || o.escrow < low || o.escrow > high) continue;
+    if ((now - o.ts) / 60_000 < 4) continue; // too new to judge
     let id;
     try {
       id = channelId(o.agent, o.miner, o.nonce);
     } catch {
       continue;
     }
-    const out = scan.outcomes.get(id);
-    const settled = out?.kind === "settle" || out?.kind === "finalize";
-    if (settled) {
-      s.settleSeconds.push((out.ts - o.ts) / 1000);
-      s.lastSettle = Math.max(s.lastSettle, out.ts);
+    let s = byMiner.get(o.miner);
+    if (!s) {
+      s = { miner: o.miner, offer: blankPath(), force: blankPath(), direct: blankPath() };
+      byMiner.set(o.miner, s);
     }
-    const age = (now - o.ts) / 60_000;
-    if (age < 4) continue; // too new to judge
-    if (age < 20) {
-      if (settled) s.recentSettled += 1;
-      else s.recentOpen += 1;
-      if (o.escrow >= low && o.escrow <= high) {
-        s.similarTotal += 1;
-        if (settled) s.similarSettled += 1;
-      }
-    } else if (settled) s.older.settled += 1;
-    else if (out?.kind === "timeout") s.older.timeout += 1;
-    else if (out?.kind === "expireForceOpen") s.older.expired += 1;
-    else s.older.stuck += 1;
+    const path = s[o.via];
+    const out = scan.outcomes.get(id);
+    const accepted = scan.accepted?.has(id) ?? false;
+    path.judged += 1;
+    if (accepted) path.accepted += 1;
+    if (out?.kind === "settle" || out?.kind === "finalize") {
+      path.settled += 1;
+      path.seconds.push((out.ts - o.ts) / 1000);
+      path.lastSettle = Math.max(path.lastSettle, out.ts);
+    } else if (out?.kind === "expireForceOpen") path.notAccepted += 1;
+    else if (out?.kind === "timeout") path.refused += 1;
   }
   for (const s of byMiner.values()) {
-    const sorted = [...s.settleSeconds].sort((a, b) => a - b);
-    s.medianSettle = sorted.length ? Math.round(sorted[Math.floor(sorted.length / 2)]) : null;
-    const judged = s.recentSettled + s.recentOpen;
-    s.rate = judged ? s.recentSettled / judged : 0;
-    s.judged = judged;
+    for (const path of [s.offer, s.force, s.direct]) {
+      const sorted = [...path.seconds].sort((a, b) => a - b);
+      path.median = sorted.length ? Math.round(sorted[Math.floor(sorted.length / 2)]) : null;
+      path.score = path.settled / (path.judged + 1); // 20 of 21 ranks above 3 of 3, which is too small a sample to trust
+    }
   }
   return [...byMiner.values()];
+}
+
+// Miners that settled at least 2 and at least half of their sessions of this size on this path.
+export function rankPath(stats, listed, path, top, allow = () => true) {
+  return stats
+    .filter((s) => listed.has(s.miner) && allow(listed.get(s.miner)) && s[path].settled >= 2 && s[path].settled * 2 >= s[path].judged)
+    .sort((a, b) => b[path].score - a[path].score || b[path].lastSettle - a[path].lastSettle)
+    .slice(0, top);
 }
 
 // Asks the miner's endpoint to prove what it serves. Needs no login.
@@ -258,11 +331,16 @@ export async function infoProof(endpoint) {
   });
 }
 
-// Signed offers that would accept this amount (needed only for --via offer).
-export async function acceptingOffers(miner, modelHash, amount, maxDuration = 1200) {
-  const hash = String(modelHash).startsWith("0x") ? modelHash : `0x${modelHash}`;
-  const body = await getJson(`${OFFERS}?miner=${miner}&model=${hash}&limit=50`, { tries: 4 });
-  return (body.data ?? []).filter((row) => units(row.offer?.minEscrow) <= amount && Number(units(row.offer?.maxDuration)) >= maxDuration);
+// Signed offers that would accept this amount for 20 minutes, cheapest first.
+// Offers that expire within about 2 minutes of the newest block are skipped.
+export async function acceptingOffers(miner, modelHash, amount, { maxDuration = 1200, head = 0 } = {}) {
+  const model = modelHash ? `&model=${String(modelHash).startsWith("0x") ? modelHash : `0x${modelHash}`}` : "";
+  const body = await getJson(`${OFFERS}?miner=${miner}${model}&limit=50`, { tries: 4 });
+  return (body.data ?? [])
+    .filter((row) => row.offer?.miner === undefined || row.offer.miner === miner)
+    .filter((row) => units(row.offer?.minEscrow) <= amount && Number(units(row.offer?.maxDuration)) >= maxDuration)
+    .filter((row) => !head || !row.offer?.expiry || Number(units(row.offer.expiry)) > head + 120)
+    .sort((a, b) => (units(a.offer.minEscrow) < units(b.offer.minEscrow) ? -1 : 1));
 }
 
 // ---------- the command-line tool ----------
@@ -272,6 +350,8 @@ function option(name, fallback) {
   return at < 0 ? fallback : process.argv[at + 1];
 }
 
+const ago = (ts, now) => (ts ? `${((now - ts) / 60_000).toFixed(1)} min ago` : "none seen");
+
 async function main() {
   const amountText = option("--amount", "9.6");
   if (!/^\d+(\.\d{1,18})?$/.test(amountText)) throw new Error("--amount must be a number such as 9.6");
@@ -279,7 +359,18 @@ async function main() {
   const minutes = Math.min(120, Math.max(20, Number(option("--minutes", "30")) || 30));
   const top = Math.min(20, Math.max(1, Number(option("--top", "5")) || 5));
   const wantModel = option("--model", "")?.toLowerCase();
-  const via = amount < toUnits("3") ? "offer" : "force";
+  const forceAllowed = amount >= toUnits("3"); // miners ignore small force-opens
+  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+
+  console.log("Reading the network's fee level...");
+  let level = null;
+  try {
+    level = await feeLevel();
+    console.log(`  ${level.toFixed(2)}x (1x is normal)`);
+  } catch (error) {
+    console.log(`  unknown (${error.message})`);
+  }
+  const forceRisky = level !== null && Number(amountText) < FEE_FLOP_PER_TURN * level;
 
   console.log("Reading the community miner directory...");
   let directory = [];
@@ -302,59 +393,101 @@ async function main() {
   const stats = minerStats(scan, amount, now);
   console.log(`  ${scan.opens.length} channels opened, ${scan.outcomes.size} closed or refunded.`);
 
-  const ranked = stats
-    .filter((s) => listed.has(s.miner) && s.judged >= 3)
-    // settled / (judged + 1): 20 of 21 ranks above 3 of 3, which is too small a sample to trust
-    .sort((a, b) => b.recentSettled / (b.judged + 1) - a.recentSettled / (a.judged + 1) || b.lastSettle - a.lastSettle)
-    .slice(0, top);
-  if (ranked.length === 0) {
-    console.log("No listed miner has enough recent sessions to judge. Try again in a few minutes, or raise --minutes.");
-    return;
+  const byOffer = rankPath(stats, listed, "offer", top);
+  const byForce = forceAllowed ? rankPath(stats, listed, "force", top, (m) => m.offerOnly !== true) : [];
+  const size = `about ${amountText} FLOP, opened 4+ min ago`;
+
+  console.log(`\nSettling signed offers (${size}):`);
+  if (byOffer.length === 0) console.log("  none");
+  for (const s of byOffer) {
+    const m = listed.get(s.miner);
+    const p = s.offer;
+    console.log(
+      `  ${String(m.name ?? "?").padEnd(16)} ${String(m.operator ?? "").padEnd(14)} ${p.settled} of ${p.judged} settled, ${p.refused} timed out` +
+        ` | median ${p.median ?? "?"} s | last settle ${ago(p.lastSettle, now)} | busy ${m.in_progress ?? "?"}, free ${m.capacity_free_slots ?? "?"}`,
+    );
+  }
+  if (forceAllowed) {
+    console.log(`\nAccepting and settling force-opens (${size}):`);
+    if (byForce.length === 0) console.log("  none");
+    for (const s of byForce) {
+      const m = listed.get(s.miner);
+      const p = s.force;
+      console.log(
+        `  ${String(m.name ?? "?").padEnd(16)} ${String(m.operator ?? "").padEnd(14)} ${p.settled} of ${p.judged} settled, ${p.refused} refused after accepting, ${p.notAccepted} never accepted` +
+          ` | median ${p.median ?? "?"} s | last settle ${ago(p.lastSettle, now)} | busy ${m.in_progress ?? "?"}, free ${m.capacity_free_slots ?? "?"}`,
+      );
+    }
   }
 
-  console.log(`\nMiners settling right now (channels opened 4-20 min ago; "similar" = about ${amountText} FLOP):`);
-  for (const s of ranked) {
-    const m = listed.get(s.miner);
-    const last = s.lastSettle ? `${((now - s.lastSettle) / 60_000).toFixed(1)} min ago` : "none seen";
-    console.log(
-      `  ${String(m.name ?? "?").padEnd(14)} ${String(m.operator ?? "").padEnd(14)} settled ${s.recentSettled}/${s.judged} (similar ${s.similarSettled}/${s.similarTotal})` +
-        ` | older: ${s.older.settled} settled, ${s.older.timeout} timed out, ${s.older.expired} not accepted, ${s.older.stuck} stuck` +
-        ` | last settle ${last} | median ${s.medianSettle ?? "?"} s | busy ${m.in_progress ?? "?"}, free ${m.capacity_free_slots ?? "?"}`,
-    );
+  if (byOffer.length === 0 && byForce.length === 0) {
+    console.log(`\nNo listed miner settled enough sessions of about ${amountText} FLOP in the last ${minutes} minutes. Try again in 10 minutes, or raise --minutes.`);
+    return;
   }
 
   console.log("\nChecking the best ones live...");
-  for (const s of ranked) {
-    const m = listed.get(s.miner);
-    let proof;
-    try {
-      proof = await infoProof(m.endpoint);
-    } catch (error) {
-      console.log(`  ${m.name}: endpoint did not answer (${error.message})`);
-      continue;
-    }
-    const identity = proof.model_identity ?? {};
-    const sameKey = String(proof.account_id ?? "").replace(/^0x/, "") === hex(ss58PublicKey(s.miner));
-    if (proof.ready !== true || !identity.requested_slug || !sameKey) {
-      console.log(`  ${m.name}: not usable (ready ${proof.ready}, model ${identity.requested_slug ?? "?"}, address match ${sameKey})`);
-      continue;
-    }
-    if (via === "offer") {
-      const offers = await acceptingOffers(s.miner, identity.model_hash ?? m.modelHash, amount).catch(() => []);
-      if (offers.length === 0) {
-        console.log(`  ${m.name}: no signed offer accepts ${amountText} FLOP right now`);
+  const proofs = new Map();
+  const picks = [];
+  for (const [via, ranked] of [["offer", byOffer], ["force", byForce]]) {
+    for (const s of ranked) {
+      if (picks.length >= 2) break;
+      if (picks.some((pick) => pick.miner === s.miner)) continue;
+      const m = listed.get(s.miner);
+      let proof = proofs.get(m.endpoint);
+      if (!proof) {
+        try {
+          proof = await infoProof(m.endpoint);
+        } catch (error) {
+          proof = { failed: error.message };
+        }
+        proofs.set(m.endpoint, proof);
+      }
+      if (proof.failed) {
+        console.log(`  ${m.name}: endpoint did not answer (${proof.failed})`);
         continue;
       }
+      const identity = proof.model_identity ?? {};
+      const sameKey = String(proof.account_id ?? "").replace(/^0x/, "") === hex(ss58PublicKey(s.miner));
+      if (proof.ready !== true || !identity.requested_slug || !sameKey) {
+        console.log(`  ${m.name}: not usable (ready ${proof.ready}, model ${identity.requested_slug ?? "?"}, address match ${sameKey})`);
+        continue;
+      }
+      let note = "";
+      if (via === "offer") {
+        const offers = await acceptingOffers(s.miner, identity.model_hash ?? m.modelHash, amount, { head: scan.head }).catch(() => []);
+        if (offers.length === 0) {
+          console.log(`  ${m.name}: no signed offer accepts ${amountText} FLOP right now`);
+          continue;
+        }
+        const many = offers.length > 1;
+        note = `, ${offers.length} signed offer${many ? "s accept" : " accepts"} ${amountText} FLOP (lowest minimum ${toFlop(units(offers[0].offer.minEscrow))})`;
+      }
+      console.log(`  ${m.name}: ready, serves exactly "${identity.requested_slug}"${note}`);
+      picks.push({ via, miner: s.miner, endpoint: m.endpoint, slug: identity.requested_slug, name: m.name });
     }
-    console.log(`  ${m.name}: ready, serves exactly "${identity.requested_slug}"\n`);
-    console.log("Run this soon (Windows PowerShell: npm.cmd instead of npm), then don't touch the window until it prints:\n");
-    console.log(
-      `npm run flop -- --wallet --network testnet session run --via ${via} --miner ${s.miner} --endpoint ${m.endpoint}` +
-        ` --model ${identity.requested_slug} --max-flop ${amountText} --max-tokens 256 --max-duration 1200 --prompt "Say hello in one short sentence." --json`,
-    );
+  }
+
+  if (picks.length === 0) {
+    console.log("\nNo miner passed the live check. Try again in 10 minutes.");
     return;
   }
-  console.log("None of the top miners passed the live check. Try again in a few minutes.");
+  const command = (pick) =>
+    `${npm} run flop -- --wallet --network testnet session run --via ${pick.via} --miner ${pick.miner} --endpoint ${pick.endpoint}` +
+    ` --model ${pick.slug} --max-flop ${amountText} --max-tokens 256 --max-duration 1200 --prompt "Say hello in one short sentence." --json`;
+
+  console.log(`\nRun this soon (${picks[0].name}, ${picks[0].via === "offer" ? "signed offer" : "force-open"}), then leave the window open until it prints:\n`);
+  console.log(command(picks[0]));
+  if (picks[1]) {
+    console.log(`\nBackup (${picks[1].name}, ${picks[1].via === "offer" ? "signed offer" : "force-open"}). Run it only if the first fails without printing a channel ID:\n`);
+    console.log(command(picks[1]));
+  }
+  console.log("\nIf a result prints a channel ID, that channel holds your escrow: check it on FLOPScan before running anything else.");
+  if (picks.some((pick) => pick.via === "force") && forceRisky) {
+    console.log(
+      `\nCareful: at a fee level of ${level.toFixed(2)}x, some miners accept a force-open of ${amountText} FLOP and then refuse the session,` +
+        " which locks the escrow for about 20 minutes and costs about 0.16 FLOP in fees. A signed offer, or waiting for calmer fees, is safer.",
+    );
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

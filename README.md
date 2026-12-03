@@ -12,14 +12,14 @@ Node.js 22 · FLOP CLI 0.10.5 · no other accounts needed
 - **An offline wallet check.** It confirms that the wallet file and password match, then prints only the public address and key type. It sends nothing over the network.
 - **A balance check without the password.** It reads only the public address from the wallet file.
 - **A faucet helper that never double-claims.** It retries a congested faucet politely and follows the faucet's own retry advice. When an outcome is uncertain, it re-checks the same signed claim (same nonce) rather than making a new one. On a cooldown, it reports the exact time the wallet can claim again.
-- **A live miner scout.** It reads the last 30 minutes of channel activity on FLOPScan and derives each channel's ID (BLAKE2b-256) to match opens with settlements and refunds. It ranks miners by how many recent sessions they actually settled, proves the best endpoints live, then prints a ready command. It is read-only, needs no packages, and never touches the wallet.
+- **A live miner scout.** It reads the last 30 minutes of channel activity on FLOPScan and derives each channel's ID (BLAKE2b-256) to match opens with settlements and refunds. It prefers miners settling signed offers of your size and holding a live offer you can use. For force-opens, it judges miners only on force-opens: whether they accepted, settled or refused. It also reads the network's fee level, proves the best endpoints live, then prints a ready command and a backup. It is read-only, needs no packages, and never touches the wallet.
 
 ## How a paid session works
 
 ```mermaid
 flowchart LR
     U([You]) --> S["scripts/scout.mjs<br/>read-only miner check"]
-    S -->|public data| P[("FLOPScan, offer feed,<br/>miner directory, miner endpoints")]
+    S -->|public data| P[("FLOPScan, offer feed, FLOP's node,<br/>miner directory, miner endpoints")]
     S -->|ready command| U
     U --> L["scripts/flop.mjs<br/>locked-down launcher"]
     L -->|wallet file + password only| CLI["FLOP CLI 0.10.5"]
@@ -31,8 +31,10 @@ The CLI locks the escrow in an on-chain channel with one miner, sends one prompt
 
 | Path | How it opens | Use it for |
 |---|---|---|
-| `--via force` | The miner has to accept first. If it doesn't, the CLI reclaims the escrow after about 11 minutes | Larger sessions, and busy periods |
-| `--via offer` | Uses a miner's signed offer and opens straight away | Small sessions, which most miners won't accept as a force-open |
+| `--via offer` | Uses a miner's signed offer and opens straight away. The miner set the price itself, so it won't turn the session down over the amount | Any size, whenever a fitting offer exists. Small sessions need it, because most miners ignore small force-opens |
+| `--via force` | The miner has to accept first. If it doesn't, the CLI reclaims the escrow after about 11 minutes | Larger sessions when no fitting offer exists |
+
+When the network is busy, fees rise, and some miners refuse a session after accepting a force-open if the escrow doesn't cover their own fees. The escrow then stays locked until the channel times out, about 20 minutes. Signed offers avoid this, so the scout tries them first and warns when a force-open looks risky at the current fee level.
 
 If anything fails after the channel opens, the CLI reclaims the escrow itself once the channel's lifetime (`--max-duration`, 1,200 seconds by default) has passed, as long as it keeps running.
 
@@ -45,8 +47,9 @@ In December 2026:
 | Faucet claim | The faucet stayed congested for about 2 hours. The claim was paid on attempt 220, with no duplicate claim. |
 | Paid session, signed offer | 0.9 FLOP was escrowed with a Testnet miner. One turn of 256 tokens was verified and the channel settled cooperatively on-chain. |
 | Paid session, force-open | 9.6 FLOP was escrowed with a miner checked live minutes earlier. It settled cooperatively about 2 minutes after opening, at a time when roughly two in three large channels across the network were not settling. |
+| Busy network, fee level near 5x | A 9.7 FLOP force-open was accepted and then refused, because the miner wanted about 16 FLOP to cover its fees at that level. The escrow came back after the channel timed out, at a cost of about 0.16 FLOP in fees. Minutes later, 9.6 FLOP through another miner's signed offer settled cooperatively. |
 
-The scout was tested end to end against mocked copies of the public APIs, and its channel-ID derivation matches real settled channels on-chain.
+The scout was tested end to end against mocked copies of the public APIs, its channel-ID derivation matches real settled channels on-chain, and its fee-level reader was checked against FLOP's public node.
 
 ## Quick start
 
@@ -70,20 +73,22 @@ Then run the command the scout prints. On Windows PowerShell, use `copy` instead
 | `npm run wallet:check` | Offline wallet file and password check | Wallet settings |
 | `npm run balance` | Balance and FLOPScan link, without the password | `FLOP_KEYSTORE` |
 | `npm run faucet:claim` | Claims Testnet FLOP; options `--minutes N` (max 720) and `--nonce N` | Wallet settings |
-| `npm run scout` | Ranks miners by recent settled sessions and checks the best live; options `--amount`, `--minutes`, `--model`, `--top` | Nothing |
+| `npm run scout` | Ranks miners by recent settled sessions of your size, offers first, checks the best live and prints a command plus a backup; options `--amount`, `--minutes`, `--model`, `--top` | Nothing |
 | `npm run flop -- …` | FLOP's official CLI, with a clean environment | Nothing |
 | `npm run flop -- --wallet …` | The same, with the wallet attached | Wallet settings |
 
 A paid session, with the values the scout prints:
 
 ```bash
-npm run flop -- --wallet --network testnet session run --via force \
+npm run flop -- --wallet --network testnet session run --via offer \
   --miner <miner-address> --endpoint <miner-endpoint> --model <exact-model-name> \
   --max-flop 9.6 --max-tokens 256 --max-duration 1200 \
   --prompt "Say hello in one short sentence." --json
 ```
 
-Success prints `"cooperative": true` and `"verified_turns": 1`.
+Success prints `"cooperative": true` and `"verified_turns": 1`. The reply text itself doesn't matter; it may ramble until the token limit.
+
+Run the scout's backup command only if the first one failed without printing a channel ID. If a result prints a channel ID, that channel holds your escrow, so check it on FLOPScan before running anything else.
 
 ## Configuration
 
@@ -99,6 +104,7 @@ Everything lives in `.env`. Copy `.env.example` to start.
 ## Session tips
 
 - **Check the miner within about 10 minutes of running.** Miners go from healthy to overloaded quickly, and a directory can show a miner as ready while it isn't serving.
+- **Don't trust a directory's minimum escrow.** It can lag far behind what a miner accepts right now. A signed offer's minimum is the miner's current price.
 - **Copy the model name exactly** as the miner's endpoint reports it. The CLI compares it character for character, and only after the escrow is locked.
 - **Keep about 0.35 FLOP spare** for the opening fee and a possible refund transaction. Fees rise when the network is busy.
 - **Don't press Ctrl+C once a session starts.** The CLI reclaims a failed session's escrow itself, but only while it keeps running.
@@ -118,7 +124,7 @@ Everything lives in `.env`. Copy `.env.example` to start.
 - Git ignores `.env`, wallet files and local tool settings. Keep the wallet export in a folder outside the project.
 - Nothing here needs a seed phrase or an API key, and the launcher won't print or export keys.
 - Installs use `--ignore-scripts`, so downloaded packages can't run setup code, and FLOP's CLI is pinned to a tested version.
-- The scout and the balance check never read the password. Everything they download is treated as data.
+- The scout and the balance check never read the password. Everything they download is treated as data. The scout's only request to FLOP's node is a read of the fee level; it signs nothing.
 
 ## Status
 
