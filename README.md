@@ -4,7 +4,7 @@ Security-first command-line scripts for using a wallet on the **FLOP Labs Testne
 
 Node.js 22 · FLOP CLI 0.10.5 · no other accounts needed
 
-> **The AI agent is gone (3 Dec 2026).** Until version 0.1.0 this repo was a Claude-powered agent that paid for FLOP inference through a gateway key, which is where its name comes from. FLOP's wallet route needs no AI agent and no API keys, so the agent, its Anthropic and gateway dependencies and their keys were removed, and the repo is now a wallet toolkit. The agent code stays in the git history (commit `1e5f912` and earlier). See [CHANGELOG.md](CHANGELOG.md).
+> **Formerly `flop-claude-agent` (retired).** Until 3 Dec 2026 this repo was called `flop-claude-agent` and held a Claude-powered agent that paid for FLOP inference through a gateway key. FLOP's wallet route needs no AI agent and no API keys, so the agent, its Anthropic and gateway dependencies and their keys were removed, and the repo was renamed `flop-testnet-toolkit`. The agent code stays in the git history (commit `1e5f912` and earlier). See [CHANGELOG.md](CHANGELOG.md).
 
 ## Highlights
 

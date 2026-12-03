@@ -18,6 +18,7 @@ The AI agent is gone. FLOP's wallet route through its official CLI needs no AI a
 
 **Changed**
 
+- The repo was renamed from `flop-claude-agent` to `flop-testnet-toolkit`. GitHub redirects the old links.
 - `.env.example` holds only the wallet settings, with the rule for quoting the password.
 - The README describes the toolkit.
 
