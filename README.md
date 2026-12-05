@@ -2,7 +2,7 @@
 
 Security-first command-line scripts for using a wallet on the **FLOP Labs Testnet**, a decentralized network where independent miners sell verified LLM inference. They claim Testnet FLOP from the faucet, find a miner that is serving right now, and run a paid inference session that settles on-chain. Everything goes through FLOP's official CLI and your own wallet file: no AI agent, no API keys, no other services.
 
-Node.js 22 · FLOP CLI 0.10.5 · no other accounts needed
+Node.js 22 · FLOP CLI 0.11.0 · no other accounts needed
 
 > **Formerly `flop-claude-agent` (retired).** Until 3 Dec 2026 this repo was called `flop-claude-agent` and held a Claude-powered agent that paid for FLOP inference through a gateway key. FLOP's wallet route needs no AI agent and no API keys, so the agent, its Anthropic and gateway dependencies and their keys were removed, and the repo was renamed `flop-testnet-toolkit`. The agent code stays in the git history (commit `1e5f912` and earlier). See [CHANGELOG.md](CHANGELOG.md).
 
@@ -22,7 +22,7 @@ flowchart LR
     S -->|public data| P[("FLOPScan, offer feed, FLOP's node,<br/>miner directory, miner endpoints")]
     S -->|ready command| U
     U --> L["scripts/flop.mjs<br/>locked-down launcher"]
-    L -->|wallet file + password only| CLI["FLOP CLI 0.10.5"]
+    L -->|wallet file + password only| CLI["FLOP CLI 0.11.0"]
     CLI -->|escrow, settle, faucet claim| N[("FLOP Testnet chain")]
     CLI -->|prompt, verified reply| M[("Miner endpoint")]
 ```
@@ -129,5 +129,5 @@ Everything lives in `.env`. Copy `.env.example` to start.
 ## Status
 
 - **Testnet only.** FLOP's Testnet tokens are for testing.
-- **Pinned to FLOP CLI 0.10.5**, the version these steps were tested with. Update it when FLOP announces a required change.
+- **Pinned to FLOP CLI 0.11.0**, the version these steps were tested with. Update it when FLOP announces a required change. If a command stops with `RUNTIME_INCOMPATIBLE`, FLOP has upgraded the network and the CLI needs a newer release; nothing was signed or sent.
 - The earlier AI agent was removed in 0.2.0; see the note at the top and [CHANGELOG.md](CHANGELOG.md).

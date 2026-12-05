@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3 (5 Dec 2026)
+
+**Changed**
+
+- FLOP CLI 0.11.0, which uses SDK 0.15.0. FLOP upgraded Testnet to runtime 1014047, and CLI 0.10.5 refused every command with `RUNTIME_INCOMPATIBLE`. Nothing was signed or sent. The `session run` options these steps use are unchanged.
+
 ## 0.2.2 (4 Dec 2026)
 
 **Changed**
